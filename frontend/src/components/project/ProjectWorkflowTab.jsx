@@ -1,0 +1,1590 @@
+import React, { useState, useEffect } from 'react';
+import {
+  GitBranch,
+  ArrowRight,
+  Plus,
+  Shield,
+  Layers,
+  CheckCircle2,
+  AlertCircle,
+  Clock,
+  Sparkles,
+  Sliders,
+  Check,
+  FileCheck,
+  Zap,
+  CheckSquare,
+  GitCommit,
+  Bookmark,
+  AlertTriangle,
+  HelpCircle,
+  Calendar,
+  TrendingUp,
+} from 'lucide-react';
+import toast from 'react-hot-toast';
+import { workflowApi, workItemTypeApi } from '../../api.js';
+import CustomSelect from '../common/CustomSelect.jsx';
+import SegmentedTabs from '../common/SegmentedTabs.jsx';
+import ConfirmModal from '../modals/ConfirmModal.jsx';
+import ModalShell, { ModalHeader, ModalFooter, Field } from '../ui/modal.jsx';
+import { PrimaryButton, SecondaryButton, Section, Card, Row, Menu } from '../ui/kit.jsx';
+import {
+  STATUS_CATEGORY_CONFIG,
+  WORK_ITEM_TYPE_CONFIG,
+  TASK_TYPE_PRESETS,
+  resolveDynamicTypeConfig,
+  HIERARCHY_LEVELS,
+  toDisplayHierarchyLevel,
+  getTypeDisplayName,
+  getTypeDescriptionDisplay,
+  generateTypeCode,
+  getStatusDisplayName,
+  getStatusCategoryDisplayName,
+  getHierarchyDisplayName,
+} from '../../constants/workConstants.js';
+
+// Helper render icon loại công việc
+const renderTypeIcon = (iconName, color = '#2563EB', size = 16) => {
+  switch (iconName) {
+    case 'Zap': return <Zap size={size} color={color} />;
+    case 'Bookmark': return <Bookmark size={size} color={color} />;
+    case 'CheckSquare': return <CheckSquare size={size} color={color} />;
+    case 'Bug': return <AlertCircle size={size} color={color} />;
+    case 'GitCommit': return <GitCommit size={size} color={color} />;
+    case 'Layers': return <Layers size={size} color={color} />;
+    case 'Sparkles': return <Sparkles size={size} color={color} />;
+    case 'FileCheck': return <FileCheck size={size} color={color} />;
+    case 'Sliders': return <Sliders size={size} color={color} />;
+    case 'AlertTriangle': return <AlertTriangle size={size} color={color} />;
+    default: return <CheckSquare size={size} color={color} />;
+  }
+};
+
+const COLOR_PRESETS = [
+  '#9333EA', '#2563EB', '#10B981', '#B42318', '#06B6D4',
+  '#D97706', '#EA580C', '#6B6F76', '#7C3AED', '#EC4899',
+];
+
+// name = tên icon lucide lưu xuống BE (giữ nguyên); short = nhãn tiếng Việt hiển thị dưới icon
+const ICON_PRESETS = [
+  { name: 'Zap', short: 'Tia chớp', label: 'Tia chớp (Hạng mục lớn)' },
+  { name: 'CheckSquare', short: 'Ô kiểm', label: 'Ô kiểm (Nhiệm vụ)' },
+  { name: 'Bookmark', short: 'Đánh dấu', label: 'Thẻ đánh dấu (Yêu cầu)' },
+  { name: 'Bug', short: 'Sự cố', label: 'Cảnh báo (Sự cố)' },
+  { name: 'GitCommit', short: 'Nhánh việc', label: 'Nhánh việc (Nhiệm vụ con)' },
+  { name: 'Layers', short: 'Phân tầng', label: 'Phân tầng (Giai đoạn)' },
+  { name: 'FileCheck', short: 'Kiểm định', label: 'Kiểm định (Nghiệm thu)' },
+  { name: 'Sparkles', short: 'Ngôi sao', label: 'Ngôi sao (Chiến dịch)' },
+  { name: 'Sliders', short: 'Tùy biến', label: 'Kênh / Tùy biến' },
+  { name: 'AlertTriangle', short: 'Cảnh báo', label: 'Cảnh báo sự cố' },
+];
+
+export default function ProjectWorkflowTab({ projectId, project, isAdmin, onTypesUpdated }) {
+  // Hộp xác nhận thay cho window.confirm: askConfirm trả về Promise<boolean>.
+  const [confirmReq, setConfirmReq] = useState(null);
+  const [openTypeMenuId, setOpenTypeMenuId] = useState(null);
+  useEffect(() => {
+    if (!openTypeMenuId) return undefined;
+    const close = (e) => {
+      if (!e.target.closest?.('[data-gh-menu]')) setOpenTypeMenuId(null);
+    };
+    document.addEventListener('mousedown', close);
+    return () => document.removeEventListener('mousedown', close);
+  }, [openTypeMenuId]);
+  const askConfirm = (opts) => new Promise((resolve) => setConfirmReq({ ...opts, resolve }));
+  const closeConfirm = (value) => {
+    confirmReq?.resolve(value);
+    setConfirmReq(null);
+  };
+  const SUBTAB_STORAGE_KEY = `project_${projectId}_workflow_subtab`;
+  const [activeSubTab, setActiveSubTab] = useState(() => {
+    try {
+      const saved = sessionStorage.getItem(SUBTAB_STORAGE_KEY);
+      if (saved === 'statuses') return 'diagram';
+      return saved || 'diagram';
+    } catch {
+      return 'diagram';
+    }
+  });
+
+  const handleSelectSubTab = (tabKey) => {
+    setActiveSubTab(tabKey);
+    try {
+      sessionStorage.setItem(SUBTAB_STORAGE_KEY, tabKey);
+    } catch (e) {}
+  };
+
+  const [workflowDetail, setWorkflowDetail] = useState(null);
+  const [workflowScheme, setWorkflowScheme] = useState(null);
+  const [statuses, setStatuses] = useState([]);
+  const [projectTypes, setProjectTypes] = useState([]);
+  const [loading, setLoading] = useState(true);
+
+  // Add / Edit Transition Modal State
+  const [isAddTransitionOpen, setIsAddTransitionOpen] = useState(false);
+  const [editingTransition, setEditingTransition] = useState(null);
+  const [fromStatusId, setFromStatusId] = useState('');
+  const [toStatusId, setToStatusId] = useState('');
+  const [transitionName, setTransitionName] = useState('');
+  const [requireAssigneeOnly, setRequireAssigneeOnly] = useState(false);
+  const [requireSubtasksDone, setRequireSubtasksDone] = useState(false);
+  const [requireResolution, setRequireResolution] = useState(false);
+  const [submittingTransition, setSubmittingTransition] = useState(false);
+
+  // Add / Edit Status Modal State
+  const [isAddStatusOpen, setIsAddStatusOpen] = useState(false);
+  const [editingStatus, setEditingStatus] = useState(null);
+  const [newStatusName, setNewStatusName] = useState('');
+  const [newStatusCategory, setNewStatusCategory] = useState('IN_PROGRESS');
+  const [newStatusColor, setNewStatusColor] = useState('#3B82F6');
+  const [newStatusDesc, setNewStatusDesc] = useState('');
+  const [submittingStatus, setSubmittingStatus] = useState(false);
+
+  // Create / Edit Work Item Type Modal State
+  const [isTypeModalOpen, setIsTypeModalOpen] = useState(false);
+  const [editingType, setEditingType] = useState(null);
+  const [typeFormData, setTypeFormData] = useState({
+    name: '',
+    code: '',
+    description: '',
+    hierarchyLevel: 0,
+    colorHex: '#3B82F6',
+    iconName: 'CheckSquare',
+  });
+  const [submittingType, setSubmittingType] = useState(false);
+
+  // Preset Template Modal State
+  const [isPresetModalOpen, setIsPresetModalOpen] = useState(false);
+  const [selectedPreset, setSelectedPreset] = useState(TASK_TYPE_PRESETS[0]);
+  const [applyingPreset, setApplyingPreset] = useState(false);
+
+  // Explanation Modal State
+  const [isExplanationModalOpen, setIsExplanationModalOpen] = useState(false);
+  const [explanationTab, setExplanationTab] = useState('hierarchy'); // 'hierarchy' | 'workflow' | 'time'
+
+  const fetchWorkflowData = async (isInitial = false) => {
+    try {
+      if (isInitial) setLoading(true);
+      const [wfRes, schemeRes, statusesRes, typesRes] = await Promise.all([
+        workflowApi.getProjectWorkflow(projectId),
+        workflowApi.getProjectWorkflowScheme(projectId),
+        workflowApi.getProjectStatuses(projectId),
+        workItemTypeApi.listByProject(projectId).catch(() => ({ data: [] })),
+      ]);
+
+      if (wfRes && wfRes.data) setWorkflowDetail(wfRes.data);
+      if (schemeRes && schemeRes.data) setWorkflowScheme(schemeRes.data);
+      if (statusesRes && statusesRes.data) setStatuses(statusesRes.data);
+      if (typesRes && typesRes.data) setProjectTypes(typesRes.data);
+    } catch (err) {
+      console.error('Failed to fetch workflow details:', err);
+    } finally {
+      if (isInitial) setLoading(false);
+    }
+  };
+
+  useEffect(() => {
+    if (projectId) {
+      fetchWorkflowData(true);
+    }
+  }, [projectId]);
+
+  const handleOpenCreateTransition = () => {
+    setEditingTransition(null);
+    setFromStatusId('');
+    setToStatusId('');
+    setTransitionName('');
+    setRequireAssigneeOnly(false);
+    setRequireSubtasksDone(false);
+    setRequireResolution(false);
+    setIsAddTransitionOpen(true);
+  };
+
+  const handleOpenEditTransition = (t) => {
+    setEditingTransition(t);
+    setFromStatusId(t.fromStatusId || '');
+    setToStatusId(t.toStatusId || '');
+    setTransitionName(t.name || '');
+
+    const conditions = Array.isArray(t.conditionsConfig) ? t.conditionsConfig : [];
+    const validators = Array.isArray(t.validatorsConfig) ? t.validatorsConfig : [];
+    setRequireAssigneeOnly(conditions.some((c) => c.type === 'ASSIGNEE_ONLY'));
+    setRequireSubtasksDone(validators.some((v) => v.type === 'ALL_SUBTASKS_DONE'));
+    setRequireResolution(validators.some((v) => v.type === 'FIELD_REQUIRED' && v.params?.fields?.includes('resolution')));
+
+    setIsAddTransitionOpen(true);
+  };
+
+  const handleSaveTransition = async (e) => {
+    e.preventDefault();
+
+    if (!workflowDetail?.id) {
+      toast.error('Không tìm thấy thông tin quy trình của dự án. Vui lòng tải lại trang.');
+      return;
+    }
+
+    if (!toStatusId) {
+      toast.error('Vui lòng chọn trạng thái đích');
+      return;
+    }
+
+    const trimmedName = transitionName.trim();
+    if (!trimmedName) {
+      toast.error('Vui lòng nhập tên bước chuyển');
+      return;
+    }
+
+    if (trimmedName.length > 150) {
+      toast.error('Tên bước chuyển tối đa 150 ký tự');
+      return;
+    }
+
+    const targetFromId = fromStatusId || null;
+    if (targetFromId && targetFromId === toStatusId) {
+      toast.error('Trạng thái đích không được trùng với trạng thái bắt đầu');
+      return;
+    }
+
+    // Kiểm tra trùng lặp bước chuyển giữa 2 trạng thái trong quy trình
+    const currentTransitions = workflowDetail?.transitions || [];
+    const isDuplicatePath = currentTransitions.some((t) => {
+      if (editingTransition && t.id === editingTransition.id) return false;
+      const tFrom = t.fromStatusId || null;
+      return tFrom === targetFromId && t.toStatusId === toStatusId;
+    });
+    if (isDuplicatePath) {
+      toast.error('Đã tồn tại bước chuyển giữa hai trạng thái này trong quy trình');
+      return;
+    }
+
+    // Kiểm tra trùng lặp tên bước chuyển (không phân biệt hoa thường)
+    const isDuplicateName = currentTransitions.some((t) => {
+      if (editingTransition && t.id === editingTransition.id) return false;
+      return (t.name || '').trim().toLowerCase() === trimmedName.toLowerCase();
+    });
+    if (isDuplicateName) {
+      toast.error(`Tên bước chuyển "${trimmedName}" đã tồn tại trong quy trình. Vui lòng đặt tên khác.`);
+      return;
+    }
+
+    try {
+      setSubmittingTransition(true);
+      const conditionsConfig = [];
+      if (requireAssigneeOnly) {
+        conditionsConfig.push({ type: 'ASSIGNEE_ONLY', params: {} });
+      }
+
+      const validatorsConfig = [];
+      if (requireSubtasksDone) {
+        validatorsConfig.push({ type: 'ALL_SUBTASKS_DONE', params: {} });
+      }
+      if (requireResolution) {
+        validatorsConfig.push({ type: 'FIELD_REQUIRED', params: { fields: ['resolution'] } });
+      }
+
+      const postFunctionsConfig = [
+        { type: 'EMIT_AUDIT_LOG', params: {} }
+      ];
+
+      const payload = {
+        workflowId: workflowDetail.id,
+        fromStatusId: targetFromId,
+        toStatusId,
+        name: trimmedName,
+        conditionsConfig,
+        validatorsConfig,
+        postFunctionsConfig,
+      };
+
+      if (editingTransition) {
+        await workflowApi.updateTransition(workflowDetail.id, editingTransition.id, payload);
+        toast.success('Cập nhật bước chuyển quy trình thành công!');
+      } else {
+        await workflowApi.createTransition(workflowDetail.id, payload);
+        toast.success('Tạo bước chuyển quy trình thành công!');
+      }
+
+      setIsAddTransitionOpen(false);
+      setEditingTransition(null);
+      setFromStatusId('');
+      setToStatusId('');
+      setTransitionName('');
+      setRequireAssigneeOnly(false);
+      setRequireSubtasksDone(false);
+      setRequireResolution(false);
+      fetchWorkflowData(false);
+    } catch (err) {
+      console.error('Failed to save transition:', err);
+      const msg =
+        err.message ||
+        err.body?.message ||
+        err.response?.data?.message ||
+        (editingTransition ? 'Cập nhật bước chuyển thất bại' : 'Tạo bước chuyển thất bại');
+      toast.error(msg);
+    } finally {
+      setSubmittingTransition(false);
+    }
+  };
+
+  const handleDeleteTransition = async (transitionId) => {
+    if (!(await askConfirm({ title: 'Xóa bước chuyển', message: 'Bạn có chắc chắn muốn xóa bước chuyển này khỏi quy trình?', confirmText: 'Xóa' }))) {
+      return;
+    }
+
+    try {
+      await workflowApi.deleteTransition(workflowDetail.id, transitionId);
+      toast.success('Đã xóa bước chuyển quy trình');
+      fetchWorkflowData(false);
+    } catch (err) {
+      console.error('Failed to delete transition:', err);
+      const msg = err.message || err.body?.message || err.response?.data?.message || 'Xóa bước chuyển thất bại';
+      toast.error(msg);
+    }
+  };
+
+  const handleOpenCreateStatus = (defaultCategory = 'IN_PROGRESS') => {
+    setEditingStatus(null);
+    setNewStatusName('');
+    setNewStatusCategory(defaultCategory);
+    setNewStatusColor(defaultCategory === 'TODO' ? '#6B6F76' : defaultCategory === 'DONE' ? '#10B981' : '#3B82F6');
+    setNewStatusDesc('');
+    setIsAddStatusOpen(true);
+  };
+
+  const handleOpenEditStatus = (st) => {
+    setEditingStatus(st);
+    setNewStatusName(st.name || '');
+    setNewStatusCategory(st.category || 'IN_PROGRESS');
+    setNewStatusColor(st.colorHex || '#3B82F6');
+    setNewStatusDesc(st.description || '');
+    setIsAddStatusOpen(true);
+  };
+
+  const handleSaveStatus = async (e) => {
+    e.preventDefault();
+    if (!newStatusName.trim()) {
+      toast.error('Vui lòng nhập tên trạng thái');
+      return;
+    }
+
+    try {
+      setSubmittingStatus(true);
+      const payload = {
+        projectId,
+        name: newStatusName.trim(),
+        category: newStatusCategory,
+        colorHex: newStatusColor,
+        description: newStatusDesc.trim(),
+      };
+
+      if (editingStatus) {
+        await workflowApi.updateStatus(editingStatus.id, payload);
+        toast.success('Cập nhật trạng thái thành công!');
+      } else {
+        await workflowApi.createStatus(payload, projectId);
+        toast.success('Tạo trạng thái mới cho dự án thành công!');
+      }
+
+      setIsAddStatusOpen(false);
+      setEditingStatus(null);
+      setNewStatusName('');
+      setNewStatusDesc('');
+      fetchWorkflowData(false);
+    } catch (err) {
+      const msg = err.response?.data?.message || (editingStatus ? 'Cập nhật trạng thái thất bại' : 'Tạo trạng thái thất bại');
+      toast.error(msg);
+    } finally {
+      setSubmittingStatus(false);
+    }
+  };
+
+  const handleDeleteStatus = async (st) => {
+    const currentStatuses = statuses.length > 0 ? statuses : (workflowDetail?.statuses || []);
+    const sameCategoryCount = currentStatuses.filter((x) => x.category === st.category).length;
+    if (sameCategoryCount <= 1) {
+      toast.error(`Không thể xóa trạng thái "${st.name}". Dự án bắt buộc phải duy trì tối thiểu 1 trạng thái cho danh mục ${st.category}!`);
+      return;
+    }
+
+    if (!(await askConfirm({ title: 'Xóa trạng thái', message: `Bạn có chắc chắn muốn xóa trạng thái "${st.name}"?`, confirmText: 'Xóa' }))) {
+      return;
+    }
+
+    try {
+      await workflowApi.deleteStatus(st.id);
+      toast.success(`Đã xóa trạng thái "${st.name}" thành công!`);
+      fetchWorkflowData(false);
+    } catch (err) {
+      const msg = err.response?.data?.message || 'Xóa trạng thái thất bại';
+      toast.error(msg);
+    }
+  };
+
+  // ─── Task Type CRUD & Preset Handlers ─────────────────────────────────────────
+  const handleOpenCreateTypeModal = () => {
+    setEditingType(null);
+    setTypeFormData({
+      name: '',
+      code: '',
+      description: '',
+      hierarchyLevel: 0,
+      colorHex: '#3B82F6',
+      iconName: 'CheckSquare',
+    });
+    setIsTypeModalOpen(true);
+  };
+
+  const handleOpenEditTypeModal = (type) => {
+    setEditingType(type);
+    setTypeFormData({
+      // Hiển thị tên/mô tả tiếng Việt (tên mặc định "Epic", "Sub-task"... được dịch); mã giữ nguyên, không hiện ra
+      name: getTypeDisplayName(type.name || type.code) || '',
+      code: type.code || '',
+      description: getTypeDescriptionDisplay(type.description) || '',
+      hierarchyLevel: type.hierarchyLevel ?? 0,
+      colorHex: type.colorHex || '#3B82F6',
+      iconName: type.iconName || 'CheckSquare',
+    });
+    setIsTypeModalOpen(true);
+  };
+
+  const handleSaveType = async (e) => {
+    e.preventDefault();
+    if (!typeFormData.name.trim()) {
+      toast.error('Vui lòng nhập tên loại công việc');
+      return;
+    }
+    // Mã loại không hiện trên giao diện: sửa thì giữ mã cũ, tạo mới thì tự sinh từ tên
+    const typeCode = editingType
+      ? (editingType.code || typeFormData.code).trim().toUpperCase()
+      : generateTypeCode(typeFormData.name, projectTypes.map((t) => t.code));
+
+    try {
+      setSubmittingType(true);
+      const payload = {
+        name: typeFormData.name.trim(),
+        code: typeCode,
+        description: typeFormData.description.trim(),
+        hierarchyLevel: Number(typeFormData.hierarchyLevel),
+        colorHex: typeFormData.colorHex,
+        iconName: typeFormData.iconName,
+      };
+
+      if (editingType) {
+        await workItemTypeApi.update(projectId, editingType.id, payload);
+        toast.success('Đã cập nhật loại công việc thành công');
+      } else {
+        await workItemTypeApi.create(projectId, payload);
+        toast.success('Đã tạo loại công việc mới thành công');
+      }
+
+      setIsTypeModalOpen(false);
+      await fetchWorkflowData(false);
+      if (onTypesUpdated) onTypesUpdated();
+    } catch (err) {
+      const msg = err.response?.data?.message || (editingType ? 'Cập nhật thất bại' : 'Tạo mới thất bại');
+      toast.error(msg);
+    } finally {
+      setSubmittingType(false);
+    }
+  };
+
+  const handleDeleteType = async (type) => {
+    // 1. Kiểm tra ràng buộc tối thiểu 1 loại cho mỗi level (Level 1, Level 0, Level -1)
+    const sameLevelTypes = projectTypes.filter((t) => t.hierarchyLevel === type.hierarchyLevel);
+    if (sameLevelTypes.length <= 1) {
+      const lvlStr = type.hierarchyLevel === 1 ? 'Cấp 3 (Hạng mục lớn)' : type.hierarchyLevel === 0 ? 'Cấp 2 (Tiêu chuẩn)' : 'Cấp 1 (Nhiệm vụ con)';
+      toast.error(`Không thể xóa! Dự án luôn phải duy trì tối thiểu 1 loại công việc cho ${lvlStr}.`);
+      return;
+    }
+
+    const typeDisplayName = getTypeDisplayName(type.name || type.code);
+    if (!(await askConfirm({ title: 'Xóa loại công việc', message: `Bạn có chắc chắn muốn xóa loại công việc "${typeDisplayName}"?`, confirmText: 'Xóa' }))) {
+      return;
+    }
+
+    try {
+      await workItemTypeApi.delete(projectId, type.id);
+      toast.success(`Đã xóa loại công việc "${typeDisplayName}" thành công`);
+      await fetchWorkflowData(false);
+      if (onTypesUpdated) onTypesUpdated();
+    } catch (err) {
+      const msg = err.response?.data?.message || 'Xóa loại công việc thất bại';
+      toast.error(msg);
+    }
+  };
+
+  const handleApplyPreset = async () => {
+    if (!selectedPreset) return;
+    if (!(await askConfirm({ title: 'Áp dụng mẫu', message: `Bạn có chắc chắn muốn áp dụng mẫu "${selectedPreset.name}"? Hệ thống sẽ thêm các loại công việc mới và cố gắng xóa các loại cũ chưa có công việc sử dụng.`, confirmText: 'Áp dụng', type: 'info' }))) {
+      return;
+    }
+
+    try {
+      setApplyingPreset(true);
+      const existingCodes = new Set(projectTypes.map((t) => (t.code || '').toUpperCase()));
+      const presetCodes = new Set(selectedPreset.types.map((t) => t.code.toUpperCase()));
+
+      // 1. Thêm các types mới trong preset
+      for (const t of selectedPreset.types) {
+        if (!existingCodes.has(t.code.toUpperCase())) {
+          try {
+            await workItemTypeApi.create(projectId, t);
+          } catch (e) {
+            console.warn('Could not create preset type:', t.code, e);
+          }
+        }
+      }
+
+      // 2. Lấy lại danh sách types mới sau khi thêm
+      const freshRes = await workItemTypeApi.listByProject(projectId);
+      const updatedTypes = freshRes?.data || [];
+
+      // 3. Xóa các types cũ không thuộc preset mới (nếu thỏa mãn điều kiện an toàn)
+      const keptDueToUse = [];
+      for (const oldType of updatedTypes) {
+        if (!presetCodes.has(oldType.code.toUpperCase())) {
+          try {
+            await workItemTypeApi.delete(projectId, oldType.id);
+          } catch (delErr) {
+            // Có thể lỗi do đang có items sử dụng hoặc vi phạm min level
+            keptDueToUse.push(getTypeDisplayName(oldType.name || oldType.code));
+          }
+        }
+      }
+
+      setIsPresetModalOpen(false);
+      await fetchWorkflowData(false);
+      if (onTypesUpdated) onTypesUpdated();
+
+      if (keptDueToUse.length > 0) {
+        toast.success(`Đã áp dụng cấu hình "${selectedPreset.name}". Giữ lại các loại: ${keptDueToUse.join(', ')} do đang có dữ liệu sử dụng hoặc để đảm bảo cấp bậc.`, { duration: 6000 });
+      } else {
+        toast.success(`Đã áp dụng toàn bộ cấu hình "${selectedPreset.name}" thành công!`);
+      }
+    } catch (err) {
+      console.error('Error applying preset:', err);
+      toast.error('Có lỗi xảy ra khi áp dụng mẫu cấu hình');
+    } finally {
+      setApplyingPreset(false);
+    }
+  };
+
+  if (loading && !workflowDetail) {
+    return (
+      <div style={{ padding: '40px', textAlign: 'center', color: '#6B6F76' }}>
+        <div style={{ display: 'inline-block', width: 24, height: 24, border: '3px solid #E6E6EA', borderTopColor: '#2563EB', borderRadius: '50%', animation: 'spin 0.8s linear infinite' }} />
+        <div style={{ marginTop: 12, fontSize: 14, fontWeight: 500 }}>Đang tải quy trình và trạng thái dự án...</div>
+      </div>
+    );
+  }
+
+  const allStatuses = statuses.length > 0 ? statuses : (workflowDetail?.statuses || []);
+  const todoStatuses = allStatuses.filter((s) => s.category === 'TODO');
+  const inProgressStatuses = allStatuses.filter((s) => s.category === 'IN_PROGRESS');
+  const doneStatuses = allStatuses.filter((s) => s.category === 'DONE');
+  const transitions = workflowDetail?.transitions || [];
+
+  return (
+    <div style={{ padding: '16px 24px 96px', maxWidth: 1040, margin: '0 auto', width: '100%', boxSizing: 'border-box' }}>
+      {/* ─── Điều hướng tab con ─── */}
+      <div style={{ marginBottom: 16 }}>
+        <SegmentedTabs
+          items={[
+            { id: 'diagram', label: `Quy trình & Trạng thái (${allStatuses.length})` },
+            { id: 'scheme', label: `Loại công việc (${projectTypes.length})` },
+          ]}
+          value={activeSubTab}
+          onChange={handleSelectSubTab}
+        />
+      </div>
+
+      {/* ─── Tab Quy trình & Trạng thái ─── */}
+      {activeSubTab === 'diagram' && (() => {
+        const lanes = [
+          ['TODO', 'Cần làm', todoStatuses],
+          ['IN_PROGRESS', 'Đang thực hiện', inProgressStatuses],
+          ['DONE', 'Hoàn thành', doneStatuses],
+        ];
+        const colorOf = (name) => allStatuses.find((x) => x.name === name)?.colorHex || '#A0A3AA';
+        // Nhóm bước chuyển theo trạng thái xuất phát, theo thứ tự các cột ở trên.
+        const orderedNames = allStatuses.map((x) => x.name);
+        const groups = [];
+        const byFrom = new Map();
+        transitions.forEach((t) => {
+          const k = t.fromStatusName || '';
+          if (!byFrom.has(k)) byFrom.set(k, []);
+          byFrom.get(k).push(t);
+        });
+        orderedNames.forEach((n) => { if (byFrom.has(n)) groups.push([n, byFrom.get(n)]); });
+        [...byFrom.keys()].filter((k) => k && !orderedNames.includes(k)).forEach((k) => groups.push([k, byFrom.get(k)]));
+        if (byFrom.has('')) groups.push(['', byFrom.get('')]);
+
+        return (
+          <div style={{ display: 'flex', flexDirection: 'column', gap: 28 }}>
+            <style>{`
+              .wf-lane{display:flex;flex-direction:column;gap:6px;min-width:0}
+              .wf-chip{display:flex;align-items:center;gap:8px;min-height:44px;padding:4px 4px 4px 12px;border:1px solid #E6E6EA;border-radius:8px;background:#FFFFFF}
+              .wf-tr{display:flex;align-items:center;gap:8px;min-height:40px;padding:4px 4px 4px 12px}
+              .wf-tr + .wf-tr{border-top:1px solid #ECECEF}
+            `}</style>
+
+            <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+              <div style={{ flex: '1 1 320px', minWidth: 0 }}>
+                <div style={{ fontSize: 14, fontWeight: 500, color: '#1B1B1F' }}>
+                  {workflowDetail?.name || 'Quy trình làm việc'}
+                  {workflowDetail?.isDefault && <span style={{ marginLeft: 8, fontSize: 12, fontWeight: 400, color: '#6B6F76' }}>Mặc định</span>}
+                </div>
+                <p style={{ margin: '2px 0 0', fontSize: 12, color: '#6B6F76', lineHeight: 1.5 }}>
+                  Công việc đi từ trái sang phải qua các nhóm trạng thái; bước chuyển quy định được phép đi từ trạng thái nào sang trạng thái nào.
+                </p>
+              </div>
+              {isAdmin && (
+                <PrimaryButton onClick={() => handleOpenCreateTransition()}>
+                  <Plus size={14} aria-hidden="true" /> Thêm bước chuyển
+                </PrimaryButton>
+              )}
+            </div>
+
+            {/* 1. Trạng thái: 3 cột theo vòng đời */}
+            <Section title="Trạng thái theo vòng đời" aside={<span style={{ fontSize: 12, color: '#6B6F76' }}>{allStatuses.length} trạng thái</span>}>
+              <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(220px, 1fr))', gap: 12, alignItems: 'start' }}>
+                {lanes.map(([cat, label, list], idx) => (
+                  <div key={cat} className="wf-lane">
+                    <div style={{ display: 'flex', alignItems: 'center', gap: 6, padding: '0 2px 2px' }}>
+                      <span style={{ flex: 1, fontSize: 12, color: '#6B6F76' }}>{idx + 1}. {label} · {list.length}</span>
+                      {isAdmin && (
+                        <button
+                          type="button"
+                          onClick={() => handleOpenCreateStatus(cat)}
+                          aria-label={`Thêm trạng thái vào nhóm ${label}`}
+                          style={{ border: 0, background: 'none', padding: 0, color: '#2563EB', fontSize: 12, cursor: 'pointer', fontFamily: 'inherit' }}
+                        >
+                          + Thêm
+                        </button>
+                      )}
+                    </div>
+                    {list.length === 0 && <div style={{ fontSize: 12, color: '#6B6F76', padding: '8px 2px' }}>Chưa có trạng thái.</div>}
+                    {list.map((st) => {
+                      const canDelete = list.length > 1;
+                      const key = `s-${st.id}`;
+                      const menuOpen = openTypeMenuId === key;
+                      return (
+                        <div key={st.id} className="wf-chip">
+                          <span aria-hidden="true" style={{ width: 8, height: 8, borderRadius: '50%', background: st.colorHex || '#A0A3AA', flexShrink: 0 }} />
+                          <div style={{ flex: 1, minWidth: 0 }}>
+                            <div style={{ fontSize: 13, fontWeight: 500, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }} title={st.name}>
+                              {getStatusDisplayName(st.name)}
+                            </div>
+                            {(st.description || cat === 'TODO') && (
+                              <div style={{ fontSize: 12, color: '#6B6F76', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }} title={st.description || ''}>
+                                {st.description || 'Trạng thái khởi tạo'}
+                              </div>
+                            )}
+                          </div>
+                          {isAdmin && (
+                            <Menu
+                              label={`Thao tác với trạng thái ${st.name}`}
+                              open={menuOpen}
+                              onToggle={() => setOpenTypeMenuId(menuOpen ? null : key)}
+                              items={[
+                                { label: 'Sửa', onClick: () => { setOpenTypeMenuId(null); handleOpenEditStatus(st); } },
+                                {
+                                  label: canDelete ? 'Xóa' : 'Xóa (cần giữ tối thiểu 1 trạng thái cho nhóm này)',
+                                  danger: canDelete,
+                                  onClick: () => { setOpenTypeMenuId(null); handleDeleteStatus(st); },
+                                },
+                              ]}
+                            />
+                          )}
+                        </div>
+                      );
+                    })}
+                  </div>
+                ))}
+              </div>
+            </Section>
+
+            {/* 2. Bước chuyển: nhóm theo trạng thái xuất phát */}
+            <Section title="Bước chuyển được phép" aside={<span style={{ fontSize: 12, color: '#6B6F76' }}>{transitions.length} bước</span>}>
+              {groups.length === 0 ? (
+                <div style={{ fontSize: 12, color: '#6B6F76' }}>Chưa có bước chuyển nào được thiết lập.</div>
+              ) : (
+                <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(340px, 1fr))', gap: 12, alignItems: 'start' }}>
+                  {groups.map(([from, list]) => (
+                    <div key={from || '__any'} style={{ border: '1px solid #E6E6EA', borderRadius: 8, minWidth: 0 }}>
+                      <div style={{ display: 'flex', alignItems: 'center', gap: 8, padding: '8px 12px', background: '#FAFAFB', borderBottom: '1px solid #ECECEF', borderRadius: '8px 8px 0 0' }}>
+                        <span style={{ fontSize: 12, color: '#6B6F76' }}>Từ</span>
+                        <span aria-hidden="true" style={{ width: 8, height: 8, borderRadius: '50%', background: from ? colorOf(from) : '#A0A3AA' }} />
+                        <span style={{ flex: 1, fontSize: 13, fontWeight: 500 }}>{from ? getStatusDisplayName(from) : 'Bất kỳ trạng thái'}</span>
+                        <span style={{ fontSize: 12, color: '#6B6F76' }}>{list.length}</span>
+                      </div>
+                      {list.map((t) => {
+                        const hasConditions = Array.isArray(t.conditionsConfig) && t.conditionsConfig.length > 0;
+                        const hasValidators = Array.isArray(t.validatorsConfig) && t.validatorsConfig.length > 0;
+                        const rules = [hasConditions && 'có điều kiện', hasValidators && 'có kiểm tra'].filter(Boolean).join(', ');
+                        const key = `t-${t.id}`;
+                        const menuOpen = openTypeMenuId === key;
+                        return (
+                          <div key={t.id} className="wf-tr">
+                            <ArrowRight size={14} color="#A0A3AA" aria-hidden="true" style={{ flexShrink: 0 }} />
+                            <span aria-hidden="true" style={{ width: 8, height: 8, borderRadius: '50%', background: colorOf(t.toStatusName), flexShrink: 0 }} />
+                            <div style={{ flex: 1, minWidth: 0 }}>
+                              <div style={{ fontSize: 13, color: '#1B1B1F', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                                {getStatusDisplayName(t.toStatusName)}
+                              </div>
+                              <div style={{ fontSize: 12, color: '#6B6F76', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }} title={t.name}>
+                                Nút “{t.name}”{rules ? ` · ${rules}` : ''}
+                              </div>
+                            </div>
+                            {isAdmin && (
+                              <Menu
+                                label={`Thao tác với bước chuyển ${t.name}`}
+                                open={menuOpen}
+                                onToggle={() => setOpenTypeMenuId(menuOpen ? null : key)}
+                                items={[
+                                  { label: 'Sửa', onClick: () => { setOpenTypeMenuId(null); handleOpenEditTransition(t); } },
+                                  { label: 'Xóa', danger: true, onClick: () => { setOpenTypeMenuId(null); handleDeleteTransition(t.id); } },
+                                ]}
+                              />
+                            )}
+                          </div>
+                        );
+                      })}
+                    </div>
+                  ))}
+                </div>
+              )}
+            </Section>
+          </div>
+        );
+      })()}
+
+      {/* ─── Tab Loại công việc ─── */}
+      {activeSubTab === 'scheme' && (
+        <div style={{ display: 'flex', flexDirection: 'column', gap: 16 }}>
+          <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+            <p style={{ flex: '1 1 320px', margin: 0, fontSize: 12, color: '#6B6F76', lineHeight: 1.5 }}>
+              Mỗi dự án luôn cần tối thiểu 1 loại cho mỗi cấp: Cấp 3 (Hạng mục lớn), Cấp 2 (Tiêu chuẩn) và Cấp 1 (Công việc con).
+            </p>
+            <SecondaryButton onClick={() => setIsExplanationModalOpen(true)}>
+              <HelpCircle size={14} color="#6B6F76" aria-hidden="true" /> Hướng dẫn phân cấp
+            </SecondaryButton>
+            {isAdmin && (
+              <>
+                <SecondaryButton onClick={() => setIsPresetModalOpen(true)}>
+                  <Sparkles size={14} color="#6B6F76" aria-hidden="true" /> Mẫu gợi ý
+                </SecondaryButton>
+                <PrimaryButton onClick={handleOpenCreateTypeModal}>
+                  <Plus size={14} aria-hidden="true" /> Thêm loại
+                </PrimaryButton>
+              </>
+            )}
+          </div>
+
+          <Section title="Loại công việc" aside={<span style={{ fontSize: 12, color: '#6B6F76' }}>Quy trình áp dụng: {workflowDetail?.name || 'Mặc định'}</span>}>
+            <Card>
+              {projectTypes.length === 0 ? (
+                <Row><span style={{ fontSize: 12, color: '#6B6F76' }}>Chưa có loại công việc nào được định cấu hình.</span></Row>
+              ) : (
+                [...projectTypes]
+                  .sort((x, y) => y.hierarchyLevel - x.hierarchyLevel)
+                  .map((t, i) => {
+                    const hex = t.colorHex || '#3B82F6';
+                    const level = t.hierarchyLevel;
+                    const levelText = level === 1 ? 'Cấp 3 · Hạng mục lớn' : level === 0 ? 'Cấp 2 · Tiêu chuẩn' : 'Cấp 1 · Công việc con';
+                    const canDelete = projectTypes.filter((x) => x.hierarchyLevel === level).length > 1;
+                    const menuOpen = openTypeMenuId === t.id;
+                    return (
+                      <div key={t.id} style={{ borderTop: i === 0 ? 0 : '1px solid #ECECEF' }}>
+                        <Row wrap>
+                          <span aria-hidden="true" style={{ display: 'inline-flex', width: 28, height: 28, borderRadius: 6, background: '#F4F4F7', alignItems: 'center', justifyContent: 'center', flexShrink: 0 }}>
+                            {renderTypeIcon(t.iconName, hex, 15)}
+                          </span>
+                          <div style={{ flex: '1 1 240px', minWidth: 0 }}>
+                            <div style={{ fontSize: 14, fontWeight: 500, color: '#1B1B1F', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                              {getTypeDisplayName(t.name || t.code)}
+                            </div>
+                            <div style={{ fontSize: 12, color: '#6B6F76', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                              {t.description ? getTypeDescriptionDisplay(t.description) : 'Chưa có mô tả'}
+                            </div>
+                          </div>
+                          <span style={{ fontSize: 12, color: '#6B6F76', whiteSpace: 'nowrap', width: 150, flexShrink: 0 }}>{levelText}</span>
+                          {isAdmin && (
+                            <Menu
+                              label={`Thao tác với ${getTypeDisplayName(t.name || t.code)}`}
+                              open={menuOpen}
+                              onToggle={() => setOpenTypeMenuId(menuOpen ? null : t.id)}
+                              items={[
+                                { label: 'Sửa', onClick: () => { setOpenTypeMenuId(null); handleOpenEditTypeModal(t); } },
+                                {
+                                  label: canDelete ? 'Xóa' : 'Xóa (cần giữ tối thiểu 1 loại cho cấp này)',
+                                  danger: canDelete,
+                                  onClick: () => { setOpenTypeMenuId(null); handleDeleteType(t); },
+                                },
+                              ]}
+                            />
+                          )}
+                        </Row>
+                      </div>
+                    );
+                  })
+              )}
+            </Card>
+          </Section>
+        </div>
+      )}
+
+      {/* ─── Thêm / sửa bước chuyển ─── */}
+      {isAddTransitionOpen && (
+        <ModalShell
+          title={editingTransition ? 'Sửa bước chuyển' : 'Thêm bước chuyển'}
+          onClose={() => {
+            setIsAddTransitionOpen(false);
+            setEditingTransition(null);
+          }}
+          busy={submittingTransition}
+          footer={
+            <ModalFooter>
+              <SecondaryButton
+                onClick={() => {
+                  setIsAddTransitionOpen(false);
+                  setEditingTransition(null);
+                }}
+                disabled={submittingTransition}
+              >
+                Hủy
+              </SecondaryButton>
+              <PrimaryButton type="submit" form="transition-form" disabled={submittingTransition}>
+                {submittingTransition ? 'Đang lưu…' : editingTransition ? 'Lưu thay đổi' : 'Thêm'}
+              </PrimaryButton>
+            </ModalFooter>
+          }
+        >
+          <form id="transition-form" onSubmit={handleSaveTransition} style={{ display: 'flex', flexDirection: 'column', gap: 14 }}>
+            <Field label="Trạng thái xuất phát">
+              <CustomSelect
+                value={fromStatusId}
+                onChange={(val) => setFromStatusId(val)}
+                options={[
+                  { value: '', label: 'Bất kỳ trạng thái nào' },
+                  ...allStatuses.map((st) => ({
+                    value: st.id,
+                    label: `${getStatusDisplayName(st.name)} (${getStatusCategoryDisplayName(st.category)})${toStatusId && st.id === toStatusId ? ' (trùng trạng thái đích)' : ''}`,
+                    disabled: toStatusId && st.id === toStatusId,
+                  })),
+                ]}
+                placeholder="Bất kỳ trạng thái nào"
+              />
+            </Field>
+
+            <Field label="Trạng thái đích" required>
+              <CustomSelect
+                value={toStatusId}
+                onChange={(val) => setToStatusId(val)}
+                options={[
+                  { value: '', label: 'Chọn trạng thái đích' },
+                  ...allStatuses.map((st) => ({
+                    value: st.id,
+                    label: `${getStatusDisplayName(st.name)} (${getStatusCategoryDisplayName(st.category)})${fromStatusId && st.id === fromStatusId ? ' (trùng trạng thái bắt đầu)' : ''}`,
+                    disabled: fromStatusId && st.id === fromStatusId,
+                  })),
+                ]}
+                placeholder="Chọn trạng thái đích"
+              />
+            </Field>
+
+            <Field label="Tên nút chuyển" htmlFor="tr-name" required>
+              <input
+                id="tr-name"
+                className="ms-in"
+                type="text"
+                data-autofocus
+                placeholder="Ví dụ: Bắt đầu làm, Gửi xét duyệt"
+                value={transitionName}
+                onChange={(e) => setTransitionName(e.target.value)}
+                maxLength={150}
+                required
+              />
+            </Field>
+
+            <fieldset style={{ margin: 0, padding: 0, border: 0 }}>
+              <legend style={{ fontSize: 12, color: '#6B6F76', padding: 0, marginBottom: 6 }}>Điều kiện chuyển</legend>
+              <div style={{ border: '1px solid #E6E6EA', borderRadius: 8 }}>
+                {[
+                  [requireAssigneeOnly, setRequireAssigneeOnly, 'Chỉ người được giao việc mới được chuyển'],
+                  [requireSubtasksDone, setRequireSubtasksDone, 'Bắt buộc mọi công việc con hoàn thành trước'],
+                  [requireResolution, setRequireResolution, 'Bắt buộc chọn lý do giải quyết'],
+                ].map(([checked, setter, label], i) => (
+                  <label key={label} style={{ display: 'flex', alignItems: 'center', gap: 10, minHeight: 40, padding: '6px 12px', borderTop: i === 0 ? 0 : '1px solid #ECECEF', fontSize: 13, cursor: 'pointer' }}>
+                    <input type="checkbox" checked={checked} onChange={(e) => setter(e.target.checked)} style={{ accentColor: '#2563EB', width: 14, height: 14 }} />
+                    <span>{label}</span>
+                  </label>
+                ))}
+              </div>
+            </fieldset>
+          </form>
+        </ModalShell>
+      )}
+
+      {/* ─── Thêm / sửa trạng thái ─── */}
+      {isAddStatusOpen && (
+        <ModalShell
+          title={editingStatus ? 'Sửa trạng thái' : 'Tạo trạng thái mới'}
+          onClose={() => {
+            setIsAddStatusOpen(false);
+            setEditingStatus(null);
+          }}
+          busy={submittingStatus}
+          footer={
+            <ModalFooter>
+              <SecondaryButton
+                onClick={() => {
+                  setIsAddStatusOpen(false);
+                  setEditingStatus(null);
+                }}
+                disabled={submittingStatus}
+              >
+                Hủy
+              </SecondaryButton>
+              <PrimaryButton type="submit" form="status-form" disabled={submittingStatus}>
+                {submittingStatus ? 'Đang lưu…' : editingStatus ? 'Cập nhật' : 'Tạo'}
+              </PrimaryButton>
+            </ModalFooter>
+          }
+        >
+          <form id="status-form" onSubmit={handleSaveStatus} style={{ display: 'flex', flexDirection: 'column', gap: 14 }}>
+            <Field label="Tên trạng thái" htmlFor="st-name" required>
+              <input
+                id="st-name"
+                className="ms-in"
+                type="text"
+                data-autofocus
+                placeholder="Ví dụ: Đang duyệt mã, Đang kiểm thử"
+                value={newStatusName}
+                onChange={(e) => setNewStatusName(e.target.value)}
+                required
+              />
+            </Field>
+
+            <Field label="Nhóm trạng thái chuẩn" required>
+              <CustomSelect
+                value={newStatusCategory}
+                onChange={(val) => setNewStatusCategory(val)}
+                options={[
+                  { value: 'TODO', label: 'Cần làm' },
+                  { value: 'IN_PROGRESS', label: 'Đang thực hiện' },
+                  { value: 'DONE', label: 'Hoàn thành' },
+                ]}
+              />
+            </Field>
+
+            <Field label="Màu hiển thị" htmlFor="st-color">
+              <div style={{ display: 'flex', gap: 8, alignItems: 'center' }}>
+                <input
+                  type="color"
+                  aria-label="Chọn màu"
+                  value={newStatusColor}
+                  onChange={(e) => setNewStatusColor(e.target.value)}
+                  style={{ width: 32, height: 32, padding: 0, border: '1px solid #DCDCE1', borderRadius: 6, background: '#FFFFFF', cursor: 'pointer' }}
+                />
+                <input id="st-color" className="ms-in" type="text" value={newStatusColor} onChange={(e) => setNewStatusColor(e.target.value)} style={{ flex: 1 }} />
+              </div>
+            </Field>
+
+            <Field label="Mô tả" htmlFor="st-desc">
+              <textarea id="st-desc" className="ms-in" rows={2} placeholder="Ý nghĩa của trạng thái" value={newStatusDesc} onChange={(e) => setNewStatusDesc(e.target.value)} />
+            </Field>
+          </form>
+        </ModalShell>
+      )}
+
+      {/* ─── Thêm / sửa loại công việc ─── */}
+      {isTypeModalOpen && (
+        <ModalShell
+          title={editingType ? 'Sửa loại công việc' : 'Thêm loại công việc'}
+          top="8vh"
+          onClose={() => setIsTypeModalOpen(false)}
+          busy={submittingType}
+          zIndex={9999}
+          footer={
+            <ModalFooter>
+              <SecondaryButton onClick={() => setIsTypeModalOpen(false)} disabled={submittingType}>Hủy</SecondaryButton>
+              <PrimaryButton type="submit" form="type-form" disabled={submittingType}>
+                {submittingType ? 'Đang lưu…' : editingType ? 'Cập nhật' : 'Tạo'}
+              </PrimaryButton>
+            </ModalFooter>
+          }
+        >
+          <style>{`
+            .wt-level{display:flex;flex-direction:column;gap:2px;text-align:left;padding:8px 10px;border:1px solid #E6E6EA;border-radius:8px;background:#FFFFFF;cursor:pointer;font-family:inherit}
+            .wt-level:hover{background:#F4F4F7}
+            .wt-level[aria-checked="true"]{border-color:#2563EB;background:#F4F5FB}
+            .wt-level:focus-visible,.wt-sw:focus-visible,.wt-ic:focus-visible{outline:2px solid #2563EB;outline-offset:2px}
+            .wt-sw{width:24px;height:24px;border-radius:50%;border:1px solid #DCDCE1;cursor:pointer;display:inline-flex;align-items:center;justify-content:center;padding:0}
+            .wt-ic{display:flex;flex-direction:column;align-items:center;gap:4px;padding:8px 4px;border:1px solid #E6E6EA;border-radius:6px;background:#FFFFFF;cursor:pointer;font-family:inherit}
+            .wt-ic:hover{background:#F4F4F7}
+            .wt-ic[aria-checked="true"]{border-color:#2563EB;background:#F4F5FB}
+          `}</style>
+          <form id="type-form" onSubmit={handleSaveType} style={{ display: 'flex', flexDirection: 'column', gap: 14 }}>
+            <Field label="Tên loại công việc" htmlFor="ty-name" required>
+              <input
+                id="ty-name"
+                className="ms-in"
+                type="text"
+                required
+                data-autofocus
+                placeholder="Ví dụ: Nghiệm thu, Yêu cầu"
+                value={typeFormData.name}
+                onChange={(e) => setTypeFormData({ ...typeFormData, name: e.target.value })}
+              />
+            </Field>
+
+            <Field label="Cấp bậc" required>
+              <div role="radiogroup" aria-label="Cấp bậc" style={{ display: 'grid', gridTemplateColumns: 'repeat(3, 1fr)', gap: 8 }}>
+                {[
+                  [1, 'Cấp 3 · Hạng mục lớn', 'Cấp cao nhất'],
+                  [0, 'Cấp 2 · Tiêu chuẩn', 'Thuộc hạng mục lớn hoặc độc lập'],
+                  [-1, 'Cấp 1 · Công việc con', 'Bắt buộc thuộc công việc Cấp 2'],
+                ].map(([lv, title, hint]) => (
+                  <button
+                    key={lv}
+                    type="button"
+                    role="radio"
+                    aria-checked={typeFormData.hierarchyLevel === lv}
+                    className="wt-level"
+                    onClick={() => setTypeFormData({ ...typeFormData, hierarchyLevel: lv })}
+                  >
+                    <span style={{ fontSize: 13, fontWeight: 500, color: '#1B1B1F' }}>{title}</span>
+                    <span style={{ fontSize: 12, color: '#6B6F76', lineHeight: 1.35 }}>{hint}</span>
+                  </button>
+                ))}
+              </div>
+            </Field>
+
+            <Field label="Mô tả" htmlFor="ty-desc">
+              <textarea
+                id="ty-desc"
+                className="ms-in"
+                rows={3}
+                placeholder="Ý nghĩa, tiêu chuẩn và cách dùng loại công việc này"
+                value={typeFormData.description}
+                onChange={(e) => setTypeFormData({ ...typeFormData, description: e.target.value })}
+              />
+            </Field>
+
+            <Field label="Màu nhận diện">
+              <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
+                {COLOR_PRESETS.map((col) => {
+                  const on = typeFormData.colorHex?.toUpperCase() === col;
+                  return (
+                    <button
+                      key={col}
+                      type="button"
+                      className="wt-sw"
+                      aria-label={`Màu ${col}`}
+                      aria-pressed={on}
+                      onClick={() => setTypeFormData({ ...typeFormData, colorHex: col })}
+                      style={{ backgroundColor: col, outline: on ? '2px solid #1B1B1F' : 'none', outlineOffset: 1 }}
+                    >
+                      {on && <Check size={12} color="#FFFFFF" aria-hidden="true" />}
+                    </button>
+                  );
+                })}
+                <div style={{ display: 'flex', alignItems: 'center', gap: 6, marginLeft: 'auto' }}>
+                  <input
+                    type="color"
+                    aria-label="Chọn màu tùy ý"
+                    value={typeFormData.colorHex}
+                    onChange={(e) => setTypeFormData({ ...typeFormData, colorHex: e.target.value })}
+                    style={{ width: 32, height: 32, padding: 0, border: '1px solid #DCDCE1', borderRadius: 6, background: '#FFFFFF', cursor: 'pointer' }}
+                  />
+                  <input
+                    className="ms-in"
+                    type="text"
+                    aria-label="Mã màu"
+                    value={typeFormData.colorHex}
+                    onChange={(e) => setTypeFormData({ ...typeFormData, colorHex: e.target.value })}
+                    style={{ width: 84, textAlign: 'center' }}
+                  />
+                </div>
+              </div>
+            </Field>
+
+            <Field label="Biểu tượng">
+              <div role="radiogroup" aria-label="Biểu tượng" style={{ display: 'grid', gridTemplateColumns: 'repeat(5, 1fr)', gap: 6 }}>
+                {ICON_PRESETS.map((ic) => {
+                  const isSelected = typeFormData.iconName === ic.name;
+                  return (
+                    <button
+                      key={ic.name}
+                      type="button"
+                      role="radio"
+                      aria-checked={isSelected}
+                      className="wt-ic"
+                      title={ic.label}
+                      onClick={() => setTypeFormData({ ...typeFormData, iconName: ic.name })}
+                    >
+                      {renderTypeIcon(ic.name, isSelected ? typeFormData.colorHex : '#6B6F76', 18)}
+                      <span style={{ fontSize: 11, color: '#6B6F76' }}>{ic.short}</span>
+                    </button>
+                  );
+                })}
+              </div>
+            </Field>
+          </form>
+        </ModalShell>
+      )}
+
+      {/* ─── Mẫu cấu hình loại công việc gợi ý ─── */}
+      {isPresetModalOpen && (
+        <ModalShell
+          title="Mẫu cấu hình loại công việc"
+          size="lg"
+          top="8vh"
+          onClose={() => setIsPresetModalOpen(false)}
+          busy={applyingPreset}
+          zIndex={9999}
+          footer={
+            <ModalFooter start="Loại cũ đang có công việc sử dụng sẽ được giữ lại">
+              <SecondaryButton onClick={() => setIsPresetModalOpen(false)} disabled={applyingPreset}>Đóng</SecondaryButton>
+              <PrimaryButton onClick={handleApplyPreset} disabled={applyingPreset || !selectedPreset}>
+                {applyingPreset ? 'Đang áp dụng…' : 'Áp dụng'}
+              </PrimaryButton>
+            </ModalFooter>
+          }
+        >
+          <style>{`
+            .wp-card{display:flex;flex-direction:column;gap:4px;text-align:left;padding:10px 12px;border:1px solid #E6E6EA;border-radius:8px;background:#FFFFFF;cursor:pointer;font-family:inherit}
+            .wp-card:hover{background:#F4F4F7}
+            .wp-card[aria-checked="true"]{border-color:#2563EB;background:#F4F5FB}
+            .wp-card:focus-visible{outline:2px solid #2563EB;outline-offset:2px}
+          `}</style>
+          <div style={{ fontSize: 12, color: '#6B6F76', marginBottom: 10 }}>
+            Chọn bộ cấu hình gợi ý theo loại hình dự án. Hệ thống thêm các loại mới và dọn các loại cũ chưa có công việc nào dùng.
+          </div>
+
+          <div role="radiogroup" aria-label="Mẫu cấu hình" style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(220px, 1fr))', gap: 8, marginBottom: 14 }}>
+            {TASK_TYPE_PRESETS.map((preset) => (
+              <button
+                key={preset.id}
+                type="button"
+                role="radio"
+                aria-checked={selectedPreset?.id === preset.id}
+                className="wp-card"
+                onClick={() => setSelectedPreset(preset)}
+              >
+                <span style={{ fontSize: 13, fontWeight: 500, color: '#1B1B1F' }}>{preset.name}</span>
+                <span style={{ fontSize: 12, color: '#6B6F76', lineHeight: 1.4 }}>{preset.description}</span>
+                <span style={{ fontSize: 12, color: '#6B6F76' }}>{preset.types.length} loại công việc</span>
+              </button>
+            ))}
+          </div>
+
+          {selectedPreset && (
+            <div>
+              <div style={{ fontSize: 12, color: '#6B6F76', marginBottom: 6 }}>Các loại trong mẫu “{selectedPreset.name}”</div>
+              <div style={{ border: '1px solid #E6E6EA', borderRadius: 8 }}>
+                {selectedPreset.types.map((t, i) => (
+                  <div
+                    key={t.code}
+                    style={{ display: 'flex', alignItems: 'center', gap: 10, minHeight: 40, padding: '6px 12px', borderTop: i === 0 ? 0 : '1px solid #ECECEF', fontSize: 13 }}
+                  >
+                    <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6, flexShrink: 0, minWidth: 130 }}>
+                      {renderTypeIcon(t.iconName, t.colorHex, 14)}
+                      <span style={{ fontWeight: 500 }}>{getTypeDisplayName(t.name || t.code)}</span>
+                    </span>
+                    <span style={{ flex: 1, minWidth: 0, color: '#6B6F76', fontSize: 12, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }} title={getTypeDescriptionDisplay(t.description)}>
+                      {getTypeDescriptionDisplay(t.description)}
+                    </span>
+                    <span style={{ fontSize: 12, color: '#6B6F76', whiteSpace: 'nowrap', flexShrink: 0 }}>Cấp {toDisplayHierarchyLevel(t.hierarchyLevel)}</span>
+                  </div>
+                ))}
+              </div>
+            </div>
+          )}
+        </ModalShell>
+      )}
+
+      {/* ─── Hướng dẫn: cấp bậc, quy trình và thời gian ─── */}
+      {isExplanationModalOpen && (
+        <ModalShell
+          labelledBy="wf-guide-title"
+          size="xl"
+          top="6vh"
+          fill
+          padded={false}
+          onClose={() => setIsExplanationModalOpen(false)}
+          bodyStyle={{ padding: 16, display: 'flex', flexDirection: 'column', gap: 16 }}
+          header={
+            <>
+              <ModalHeader
+                id="wf-guide-title"
+                title="Cấp bậc, quy trình và thời gian"
+                sub="Cách phân cấp công việc, quan hệ trạng thái quy trình và cơ chế cộng dồn thời gian tự động"
+                onClose={() => setIsExplanationModalOpen(false)}
+              />
+              <div style={{ padding: '8px 16px', borderBottom: '1px solid #ECECEF', overflowX: 'auto' }}>
+                <SegmentedTabs
+                  items={[
+                    { id: 'hierarchy', label: 'Phân cấp công việc' },
+                    { id: 'workflow', label: 'Quy trình & trạng thái' },
+                    { id: 'time', label: 'Quan hệ thời gian' },
+                  ]}
+                  value={explanationTab}
+                  onChange={setExplanationTab}
+                />
+              </div>
+            </>
+          }
+          footer={
+            <ModalFooter>
+              <PrimaryButton onClick={() => setIsExplanationModalOpen(false)}>Đã hiểu</PrimaryButton>
+            </ModalFooter>
+          }
+        >
+              {/* ─── TAB 1: HIERARCHY LEVELS ─── */}
+              {explanationTab === 'hierarchy' && (
+                <div style={{ display: 'flex', flexDirection: 'column', gap: 16 }}>
+                  {/* Rule Banner */}
+                  <div
+                    style={{
+                      display: 'flex',
+                      alignItems: 'flex-start',
+                      gap: 12,
+                      padding: 14,
+                      borderRadius: 8,
+                      backgroundColor: '#F4F4F7',
+                      border: '1px solid #DCDCE1',
+                      fontSize: 13,
+                      color: '#2563EB',
+                      lineHeight: 1.5,
+                    }}
+                  >
+                    <Shield size={18} color="#2563EB" style={{ marginTop: 2, flexShrink: 0 }} />
+                    <div>
+                      <strong>Ràng buộc bất biến của hệ thống:</strong> Mỗi dự án luôn bắt buộc phải duy trì tối thiểu <strong>1 loại cho Cấp 3</strong>, <strong>1 loại cho Cấp 2</strong>, và <strong>1 loại cho Cấp 1</strong>. Hệ thống ngăn chặn việc xóa hoặc chuyển đổi làm mất đi loại công việc duy nhất của bất kỳ cấp độ nào.
+                    </div>
+                  </div>
+
+                  {/* Visual Tree Flow */}
+                  <div
+                    style={{
+                      display: 'flex',
+                      alignItems: 'center',
+                      justifyContent: 'center',
+                      padding: '14px',
+                      backgroundColor: '#FAFAFB',
+                      borderRadius: 10,
+                      border: '1px solid #E6E6EA',
+                      gap: 12,
+                      flexWrap: 'wrap',
+                    }}
+                  >
+                    <div style={{ display: 'flex', alignItems: 'center', gap: 8, padding: '8px 14px', borderRadius: 8, backgroundColor: '#F4F4F7', border: '1px solid #F4F4F7' }}>
+                      <Zap size={16} color="#9333EA" />
+                      <span style={{ fontSize: 13, fontWeight: 600, color: '#3C3F45' }}>Cấp 3: Hạng mục lớn</span>
+                    </div>
+
+                    <ArrowRight size={18} color="#6B6F76" />
+
+                    <div style={{ display: 'flex', alignItems: 'center', gap: 8, padding: '8px 14px', borderRadius: 8, backgroundColor: '#F4F4F7', border: '1px solid #DCDCE1' }}>
+                      <CheckSquare size={16} color="#2563EB" />
+                      <span style={{ fontSize: 13, fontWeight: 600, color: '#2563EB' }}>Cấp 2: Tiêu chuẩn (Nhiệm vụ / Yêu cầu / Sự cố)</span>
+                    </div>
+
+                    <ArrowRight size={18} color="#6B6F76" />
+
+                    <div style={{ display: 'flex', alignItems: 'center', gap: 8, padding: '8px 14px', borderRadius: 8, backgroundColor: '#F4F4F7', border: '1px solid #DCDCE1' }}>
+                      <GitCommit size={16} color="#0284C7" />
+                      <span style={{ fontSize: 13, fontWeight: 600, color: '#3C3F45' }}>Cấp 1: Nhiệm vụ con</span>
+                    </div>
+                  </div>
+
+                  {/* Level Cards */}
+                  <div style={{ display: 'flex', flexDirection: 'column', gap: 14 }}>
+                    {/* Level 1 Card */}
+                    <div
+                      style={{
+                        padding: 16,
+                        borderRadius: 10,
+                        border: '1px solid #F4F4F7',
+                        backgroundColor: '#F4F4F7',
+                      }}
+                    >
+                      <div style={{ display: 'flex', alignItems: 'center', gap: 10, marginBottom: 8 }}>
+                        <span style={{ padding: '3px 10px', borderRadius: 6, fontSize: 12, fontWeight: 600, backgroundColor: '#9333EA', color: '#FFFFFF' }}>
+                          Cấp 3
+                        </span>
+                        <h4 style={{ fontSize: 15, fontWeight: 600, color: '#3C3F45', margin: 0 }}>
+                          Hạng Mục Lớn — Tầng Bao Quát & Chiến Lược
+                        </h4>
+                      </div>
+                      <p style={{ fontSize: 13, color: '#3C3F45', margin: '0 0 10px 0', lineHeight: 1.5 }}>
+                        Đại diện cho mục tiêu dài hạn, cụm tính năng lớn, gói thầu trọng điểm hoặc sáng kiến chiến lược kéo dài qua nhiều tháng hoặc nhiều chu kỳ làm việc.
+                      </p>
+                      <ul style={{ margin: 0, paddingLeft: 20, fontSize: 13, color: '#3C3F45', lineHeight: 1.6 }}>
+                        <li><strong>Vị trí cây phân cấp:</strong> Là cấp cao nhất trong dự án (Tuyệt đối <strong>không được phép có công việc cha</strong>).</li>
+                        <li><strong>Quan hệ con:</strong> Chỉ chứa trực tiếp các công việc con thuộc <strong>Cấp 2</strong>. Không được chứa trực tiếp Công việc con Cấp 1.</li>
+                        <li><strong>Ví dụ:</strong> <em>Hệ thống Cổng Thanh Toán Trực Tuyến</em>, <em>Thi công hạng mục Cọc & Móng Tòa nhà</em>, <em>Chiến dịch Marketing Tết 2026</em>.</li>
+                      </ul>
+                    </div>
+
+                    {/* Level 0 Card */}
+                    <div
+                      style={{
+                        padding: 16,
+                        borderRadius: 10,
+                        border: '1px solid #DCDCE1',
+                        backgroundColor: '#F4F4F7',
+                      }}
+                    >
+                      <div style={{ display: 'flex', alignItems: 'center', gap: 10, marginBottom: 8 }}>
+                        <span style={{ padding: '3px 10px', borderRadius: 6, fontSize: 12, fontWeight: 600, backgroundColor: '#2563EB', color: '#FFFFFF' }}>
+                          Cấp 2
+                        </span>
+                        <h4 style={{ fontSize: 15, fontWeight: 600, color: '#2563EB', margin: 0 }}>
+                          Công Việc Tiêu Chuẩn (Công việc, Yêu cầu, Sự cố...) — Tầng Thực Thi Cốt Lõi
+                        </h4>
+                      </div>
+                      <p style={{ fontSize: 13, color: '#2563EB', margin: '0 0 10px 0', lineHeight: 1.5 }}>
+                        Là đơn vị công việc trọng tâm phục vụ lập kế hoạch chu kỳ, phân công thành viên phụ trách và theo dõi tiến độ hàng tuần.
+                      </p>
+                      <ul style={{ margin: 0, paddingLeft: 20, fontSize: 13, color: '#2563EB', lineHeight: 1.6 }}>
+                        <li><strong>Vị trí cây phân cấp:</strong> Có thể trực thuộc một Hạng mục lớn (Cấp 3) hoặc có thể đứng độc lập không cần cha.</li>
+                        <li><strong>Phân công & Ước lượng:</strong> Được gán trực tiếp cho người phụ trách, có điểm ước lượng, ngày bắt đầu và hạn chót hoàn thành.</li>
+                        <li><strong>Quan hệ con:</strong> Có thể chứa nhiều Công việc con (**Cấp 1**) bên dưới để phân rã kỹ thuật.</li>
+                        <li><strong>Ví dụ:</strong> <em>Tích hợp cổng thanh toán</em>, <em>Sửa lỗi ứng dụng khi tải tệp</em>, <em>Đổ bê tông dầm sàn tầng 1</em>.</li>
+                      </ul>
+                    </div>
+
+                    {/* Level -1 Card */}
+                    <div
+                      style={{
+                        padding: 16,
+                        borderRadius: 10,
+                        border: '1px solid #DCDCE1',
+                        backgroundColor: '#FAFAFB',
+                      }}
+                    >
+                      <div style={{ display: 'flex', alignItems: 'center', gap: 10, marginBottom: 8 }}>
+                        <span style={{ padding: '3px 10px', borderRadius: 6, fontSize: 12, fontWeight: 600, backgroundColor: '#0284C7', color: '#FFFFFF' }}>
+                          Cấp 1
+                        </span>
+                        <h4 style={{ fontSize: 15, fontWeight: 600, color: '#3C3F45', margin: 0 }}>
+                          Công Việc Con — Tầng Tác Vụ Vi Mô Chi Tiết
+                        </h4>
+                      </div>
+                      <p style={{ fontSize: 13, color: '#0284C7', margin: '0 0 10px 0', lineHeight: 1.5 }}>
+                        Dành cho các tác vụ kỹ thuật nhỏ từ 1-8 giờ để phân chia cụ thể các bước thực hiện cho từng cá nhân.
+                      </p>
+                      <ul style={{ margin: 0, paddingLeft: 20, fontSize: 13, color: '#3C3F45', lineHeight: 1.6 }}>
+                        <li><strong>Vị trí cây phân cấp:</strong> Bắt buộc <strong>phải có công việc cha thuộc Cấp 2</strong>. Không thể đứng độc lập một mình.</li>
+                        <li><strong>Giới hạn phân cấp:</strong> Không thể chia thêm cấp con bên dưới (không có cấp cháu).</li>
+                        <li><strong>Ví dụ:</strong> <em>Viết hàm mã hóa bảo mật</em>, <em>Cắt giao diện cửa sổ thông báo</em>, <em>Kiểm tra chất lượng vật tư</em>.</li>
+                      </ul>
+                    </div>
+                  </div>
+                </div>
+              )}
+
+              {/* ─── TAB 2: WORKFLOW & STATUS ─── */}
+              {explanationTab === 'workflow' && (
+                <div style={{ display: 'flex', flexDirection: 'column', gap: 16 }}>
+                  {/* Intro Banner */}
+                  <div
+                    style={{
+                      padding: 16,
+                      borderRadius: 10,
+                      backgroundColor: '#FAFAFB',
+                      border: '1px solid #E6E6EA',
+                      lineHeight: 1.6,
+                      fontSize: 13,
+                      color: '#3C3F45',
+                    }}
+                  >
+                    <div style={{ display: 'flex', alignItems: 'center', gap: 8, marginBottom: 6 }}>
+                      <GitBranch size={18} color="#2563EB" />
+                      <strong style={{ fontSize: 14, color: '#1B1B1F' }}>Tại sao cần phân tách Sơ đồ Quy trình theo Loại Công việc?</strong>
+                    </div>
+                    Trong thực tế, mỗi loại hình công việc có một vòng đời và quy trình kiểm duyệt hoàn toàn khác nhau. Hệ thống cho phép gán mỗi <strong>Loại công việc</strong> với một sơ đồ trạng thái riêng biệt để phản ánh đúng thực tế vận hành.
+                  </div>
+
+                  {/* Workflow Comparison Grid */}
+                  <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr 1fr', gap: 12 }}>
+                    {/* Bug Flow */}
+                    <div style={{ padding: 14, borderRadius: 8, border: '1px solid #DCDCE1', backgroundColor: '#FDF6F5' }}>
+                      <div style={{ display: 'flex', alignItems: 'center', gap: 6, marginBottom: 8, color: '#B42318', fontWeight: 600, fontSize: 13 }}>
+                        <AlertCircle size={16} />
+                        <span>Quy trình Xử lý Lỗi</span>
+                      </div>
+                      <div style={{ fontSize: 12, color: '#B42318', lineHeight: 1.5 }}>
+                        Cần kiểm thử và xác minh nghiêm ngặt qua nhiều bước:
+                        <div style={{ marginTop: 8, padding: 8, backgroundColor: '#FFFFFF', borderRadius: 6, border: '1px solid #DCDCE1', fontSize: 11 }}>
+                          Mới tạo → Đã xác nhận → Đang sửa lỗi → Kiểm tra lại → Đã hoàn tất
+                        </div>
+                      </div>
+                    </div>
+
+                    {/* Standard Flow */}
+                    <div style={{ padding: 14, borderRadius: 8, border: '1px solid #DCDCE1', backgroundColor: '#F4F4F7' }}>
+                      <div style={{ display: 'flex', alignItems: 'center', gap: 6, marginBottom: 8, color: '#2563EB', fontWeight: 600, fontSize: 13 }}>
+                        <CheckSquare size={16} />
+                        <span>Quy trình Công việc / Yêu cầu</span>
+                      </div>
+                      <div style={{ fontSize: 12, color: '#2563EB', lineHeight: 1.5 }}>
+                        Dòng chảy công việc linh hoạt tinh gọn:
+                        <div style={{ marginTop: 8, padding: 8, backgroundColor: '#FFFFFF', borderRadius: 6, border: '1px solid #DCDCE1', fontSize: 11 }}>
+                          Cần làm → Đang thực hiện → Chờ duyệt → Hoàn thành
+                        </div>
+                      </div>
+                    </div>
+
+                    {/* Epic Flow */}
+                    <div style={{ padding: 14, borderRadius: 8, border: '1px solid #F4F4F7', backgroundColor: '#F4F4F7' }}>
+                      <div style={{ display: 'flex', alignItems: 'center', gap: 6, marginBottom: 8, color: '#9333EA', fontWeight: 600, fontSize: 13 }}>
+                        <Zap size={16} />
+                        <span>Quy trình Hạng mục lớn Vĩ mô</span>
+                      </div>
+                      <div style={{ fontSize: 12, color: '#3C3F45', lineHeight: 1.5 }}>
+                        Theo dõi tiến độ phát triển giai đoạn cấp quản lý:
+                        <div style={{ marginTop: 8, padding: 8, backgroundColor: '#FFFFFF', borderRadius: 6, border: '1px solid #DCDCE1', fontSize: 11 }}>
+                          Bản thảo → Kế hoạch → Đang thực hiện → Hoàn tất
+                        </div>
+                      </div>
+                    </div>
+                  </div>
+
+                  {/* Guards & Validators */}
+                  <div style={{ padding: 16, borderRadius: 10, border: '1px solid #E6E6EA', backgroundColor: '#FFFFFF' }}>
+                    <h4 style={{ fontSize: 14, fontWeight: 600, color: '#1B1B1F', margin: '0 0 10px 0', display: 'flex', alignItems: 'center', gap: 8 }}>
+                      <Shield size={16} color="#059669" />
+                      <span>Các Điều Kiện Chặn Chuyển Trạng Thái</span>
+                    </h4>
+                    <div style={{ display: 'flex', flexDirection: 'column', gap: 10, fontSize: 13, color: '#3C3F45' }}>
+                      <div style={{ display: 'flex', alignItems: 'flex-start', gap: 8 }}>
+                        <CheckCircle2 size={16} color="#059669" style={{ marginTop: 2, flexShrink: 0 }} />
+                        <div>
+                          <strong>Toàn bộ việc con phải hoàn thành trước:</strong> Công việc cha (Cấp 2) chỉ được phép kéo sang <code>Hoàn thành</code> khi tất cả các Công việc con (Cấp 1) trực thuộc đã hoàn thành. Ngăn chặn việc đóng việc khi chưa hoàn tất.
+                        </div>
+                      </div>
+                      <div style={{ display: 'flex', alignItems: 'flex-start', gap: 8 }}>
+                        <CheckCircle2 size={16} color="#059669" style={{ marginTop: 2, flexShrink: 0 }} />
+                        <div>
+                          <strong>Đúng người được giao việc:</strong> Chỉ người thực hiện chính được phân công (hoặc Quản trị viên) mới có quyền bấm chuyển công việc sang bước tiếp theo.
+                        </div>
+                      </div>
+                      <div style={{ display: 'flex', alignItems: 'flex-start', gap: 8 }}>
+                        <CheckCircle2 size={16} color="#059669" style={{ marginTop: 2, flexShrink: 0 }} />
+                        <div>
+                          <strong>Bắt buộc nhập dữ liệu:</strong> Yêu cầu nhập lý do xử lý hoặc mô tả nghiệm thu trước khi chuyển sang trạng thái kết thúc.
+                        </div>
+                      </div>
+                    </div>
+                  </div>
+
+                  {/* 3 Categories Note */}
+                  <div style={{ padding: 14, borderRadius: 8, backgroundColor: '#FAFAFB', border: '1px solid #E6E6EA', fontSize: 12, color: '#6B6F76' }}>
+                    <strong>Chuẩn hóa 3 Nhóm Danh mục Trạng thái:</strong> Mọi trạng thái dù có tên gọi tùy biến thế nào cũng được phân về đúng 1 trong 3 nhóm chuẩn: <code>Cần làm</code>, <code>Đang thực hiện</code>, và <code>Hoàn thành</code> để hệ thống tự động tính toán báo cáo tiến độ và biểu đồ tiến độ chu kỳ.
+                  </div>
+                </div>
+              )}
+
+              {/* ─── TAB 3: TIME RELATIONSHIPS ─── */}
+              {explanationTab === 'time' && (
+                <div style={{ display: 'flex', flexDirection: 'column', gap: 16 }}>
+                  {/* Rollup Engine Card */}
+                  <div
+                    style={{
+                      padding: 16,
+                      borderRadius: 10,
+                      backgroundColor: '#F4F4F7',
+                      border: '1px solid #DCDCE1',
+                    }}
+                  >
+                    <div style={{ display: 'flex', alignItems: 'center', gap: 8, marginBottom: 8, color: '#3C3F45' }}>
+                      <TrendingUp size={18} />
+                      <h4 style={{ fontSize: 15, fontWeight: 600, margin: 0 }}>
+                        Cơ Chế Cộng Dồn Thời Gian Tự Động
+                      </h4>
+                    </div>
+                    <p style={{ fontSize: 13, color: '#3C3F45', margin: '0 0 12px 0', lineHeight: 1.5 }}>
+                      Hệ thống tự động đồng bộ thời gian từ cấp công việc con lên cấp cha và hạng mục lớn theo thời gian thực:
+                    </p>
+                    <div style={{ display: 'flex', flexDirection: 'column', gap: 8, fontSize: 13, color: '#3C3F45' }}>
+                      <div style={{ padding: 10, backgroundColor: '#FFFFFF', borderRadius: 8, border: '1px solid #DCDCE1' }}>
+                        <strong>1. Ghi nhận thời gian tại Công việc con (Cấp 1):</strong> Thành viên trực tiếp ghi nhận thời gian làm việc thực tế và thời gian ước lượng chi tiết tại từng công việc con cụ thể.
+                      </div>
+                      <div style={{ padding: 10, backgroundColor: '#FFFFFF', borderRadius: 8, border: '1px solid #DCDCE1' }}>
+                        <strong>2. Tự động lũy kế lên Công việc cha (Cấp 2):</strong> Tổng thời gian thực tế và ước lượng của công việc cha sẽ tự động cộng dồn từ toàn bộ các công việc con bên dưới:
+                        <div style={{ marginTop: 4, fontFamily: 'monospace', color: '#3C3F45', fontWeight: 600 }}>
+                          Tổng thời gian = Thời gian ghi nhận trực tiếp + ∑(Thời gian của các công việc con)
+                        </div>
+                      </div>
+                      <div style={{ padding: 10, backgroundColor: '#FFFFFF', borderRadius: 8, border: '1px solid #DCDCE1' }}>
+                        <strong>3. Tiến độ tổng thể Hạng mục lớn (Cấp 3):</strong> Hệ thống tính toán tỷ lệ % hoàn thành dựa trên tổng thời gian đã ghi nhận và số lượng công việc trực thuộc đã hoàn thành.
+                      </div>
+                    </div>
+                  </div>
+
+                  {/* Dates Constraints Card */}
+                  <div
+                    style={{
+                      padding: 16,
+                      borderRadius: 10,
+                      backgroundColor: '#F4F4F7',
+                      border: '1px solid #DCDCE1',
+                    }}
+                  >
+                    <div style={{ display: 'flex', alignItems: 'center', gap: 8, marginBottom: 8, color: '#2563EB' }}>
+                      <Calendar size={18} />
+                      <h4 style={{ fontSize: 15, fontWeight: 600, margin: 0 }}>
+                        Ràng Buộc Thời Gian Cây Công Việc
+                      </h4>
+                    </div>
+                    <ul style={{ margin: 0, paddingLeft: 20, fontSize: 13, color: '#2563EB', lineHeight: 1.6 }}>
+                      <li><strong>Thời hạn Công việc con (Cấp 1):</strong> Ngày bắt đầu và hạn chót của công việc con <strong>phải nằm trọn vẹn</strong> trong khoảng thời gian diễn ra của công việc cha. Hệ thống tự động chặn không cho công việc con kết thúc sau công việc cha.</li>
+                      <li><strong>Thời hạn Công việc cha (Cấp 2):</strong> Phải nằm trong chu kỳ làm việc đang chạy hoặc nằm trong khung thời gian tổng thể của Hạng mục lớn (Cấp 3).</li>
+                      <li><strong>Biểu đồ tiến độ & Dòng thời gian:</strong> Thanh thời gian của Hạng mục lớn sẽ tự động co giãn bao trùm từ ngày bắt đầu sớm nhất đến ngày kết thúc muộn nhất của các công việc trực thuộc bên dưới.</li>
+                    </ul>
+                  </div>
+
+                  {/* Completed Timestamp & Metrics */}
+                  <div
+                    style={{
+                      padding: 16,
+                      borderRadius: 10,
+                      backgroundColor: '#F4F4F7',
+                      border: '1px solid #F4F4F7',
+                    }}
+                  >
+                    <div style={{ display: 'flex', alignItems: 'center', gap: 8, marginBottom: 8, color: '#3C3F45' }}>
+                      <Clock size={18} />
+                      <h4 style={{ fontSize: 15, fontWeight: 600, margin: 0 }}>
+                        Chốt Mốc Hoàn Tất & Chỉ Số Hiệu Suất
+                      </h4>
+                    </div>
+                    <div style={{ fontSize: 13, color: '#3C3F45', lineHeight: 1.5 }}>
+                      Khi một công việc được kéo sang trạng thái thuộc nhóm <code>Hoàn thành</code>, hệ thống tự động ghi nhận thời điểm hoàn tất thực tế, từ đó tính toán tự động:
+                      <ul style={{ margin: '8px 0 0 0', paddingLeft: 20 }}>
+                        <li><strong>Thời gian chu trình tổng thể:</strong> Tổng thời gian từ thời điểm công việc được tạo đến khi hoàn thành xong.</li>
+                        <li><strong>Thời gian xử lý thực tế:</strong> Thời gian thực tế đội ngũ tập trung làm việc (tính từ lúc bắt đầu thực hiện đến khi hoàn thành).</li>
+                      </ul>
+                    </div>
+                  </div>
+                </div>
+              )}
+        </ModalShell>
+      )}
+      <ConfirmModal
+        isOpen={!!confirmReq}
+        title={confirmReq?.title}
+        message={confirmReq?.message}
+        confirmText={confirmReq?.confirmText}
+        type={confirmReq?.type || 'danger'}
+        onConfirm={() => closeConfirm(true)}
+        onCancel={() => closeConfirm(false)}
+      />
+    </div>
+  );
+}

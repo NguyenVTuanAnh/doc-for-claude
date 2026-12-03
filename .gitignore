@@ -1,0 +1,42 @@
+# Maven
+target/
+**/target/
+.agents
+# IntelliJ
+.idea/
+*.iml
+out/
+.mvn
+# VS Code
+.vscode/
+
+# Logs
+*.log
+logs/
+
+# Environment
+.env
+.env.*
+
+# OS
+.DS_Store
+Thumbs.db
+
+# Runtime data
+data/
+
+*.bkp
+
+docs/deployment 
+
+.antigravity
+!.env.example
+
+# Bí mật GitHub cục bộ của work-service
+**/github-secrets.yml
+**/ai-secrets.yml
+secret/
+docs/report/tham_khao/B21DCCN341-Hoàng Đình Hiệp.pdf
+docs/report/docx/3_2_PHAN_TICH_HE_THONG.docx
+docs/report/img
+docs/test/log/
